@@ -172,3 +172,87 @@ test('批次核准：不重複加入，名單讀取次數不隨人數增加', ()
   };
   assert.equal(readsFor(50), readsFor(2));
 });
+
+test('學費：竄改網頁送來的單價無效，一律用課程價目表', () => {
+  const { gas, sheet, form, slot } = setup();
+  for (const [i, fake] of ['數學 ($1/hr)', '數學 $1', '數學 （$1/hr）'].entries()) {
+    assert.equal(gas.submitSignupFromWeb(form({ classType: fake, slots: slot(i, 0) })).status, 'success');
+  }
+  assert.equal(sheet('StudentBilling').getRange(2, 5).getValue(), 1500);
+  assert.equal(typeof gas.calculateStudentBilling, 'undefined', '計費不開放給網頁呼叫');
+});
+
+test('讀取次數：選課、課表、查詢都不能悄悄變多', () => {
+  const { gas, stats, form } = setup();
+  const reads = (fn) => { gas.clearSheetSnapshots_(); stats.reads = 0; fn(); return stats.reads; };
+  assert.ok(reads(() => gas.submitSignupFromWeb(form())) <= 11);
+  gas.clearTimetableCache_();
+  assert.ok(reads(() => gas.getTimetableDataForJson()) <= 10);
+  assert.ok(reads(() => gas.searchStudentData(STUDENT, false)) <= 5);
+});
+
+test('行事曆：選課只排背景同步，多次變動只排一次', () => {
+  const { gas, sheet, form, slot, triggerNames } = setup();
+  const pending = () => triggerNames().filter((n) => n === 'processCalendarSync').length;
+  gas.submitSignupFromWeb(form());
+  assert.equal(pending(), 0, '沒開啟行事曆就不排');
+
+  sheet('Config').getRange('B12').setValue('teacher@example.com');
+  sheet('Config').getRange('B13').setValue(true);
+  gas.submitSignupFromWeb(form({ slots: slot(1, 0) }));
+  gas.submitSignupFromWeb(form({ slots: slot(2, 0) }));
+  assert.equal(pending(), 1);
+  gas.processCalendarSync();
+  assert.equal(pending(), 0);
+});
+
+test('密碼：第一次登入後試算表不留明文，只存雜湊', () => {
+  const { gas, sheet, props } = setup();
+  assert.equal(gas.verifyTeacherPassword('wrong').success, false);
+  assert.equal(gas.verifyTeacherPassword(PASSWORD).success, true);
+  const everything = () => JSON.stringify(sheet('Config').getDataRange().getValues()) + JSON.stringify(props.getProperties());
+  assert.ok(!everything().includes(PASSWORD));
+  assert.equal(gas.verifyTeacherPassword(PASSWORD).success, true);
+  assert.equal(gas.verifyTeacherPassword('wrong').success, false);
+  assert.equal(gas.verifyTeacherPassword(gas.SECRET_SAVED_NOTE_).success, false, '提示文字不能當密碼');
+
+  gas.saveConfigSettingsFromAdmin(PASSWORD, { adminPassword: 'second-password' });
+  assert.ok(!everything().includes('second-password'));
+  assert.equal(gas.verifyTeacherPassword(PASSWORD).success, false);
+  assert.equal(gas.verifyTeacherPassword('second-password').success, true);
+});
+
+test('密碼：在試算表直接輸入新密碼可重設，清空儲存格不會讓密碼失效', () => {
+  const { gas, sheet } = setup();
+  gas.verifyTeacherPassword(PASSWORD);
+  const cell = sheet('Config').getRange('B19');
+  cell.setValue('typed-in-sheet');
+  gas.onEdit({ range: cell });
+  assert.equal(cell.getValue(), gas.SECRET_SAVED_NOTE_);
+  assert.equal(gas.verifyTeacherPassword('typed-in-sheet').success, true);
+  assert.equal(gas.verifyTeacherPassword(PASSWORD).success, false);
+
+  cell.setValue('');
+  gas.onEdit({ range: cell });
+  assert.equal(cell.getValue(), gas.SECRET_SAVED_NOTE_);
+  assert.equal(gas.verifyTeacherPassword('typed-in-sheet').success, true);
+});
+
+test('Gemini 金鑰：移出試算表、不放在網址，清空即移除', () => {
+  const { gas, sheet, stats, props } = setup();
+  const cell = sheet('Config').getRange('B21');
+  cell.setValue('AIza-test-key');
+  gas.onEdit({ range: cell });
+  assert.equal(cell.getValue(), gas.SECRET_SAVED_NOTE_);
+
+  gas.parseSelectionWithGemini('我想上數學');
+  assert.ok(stats.fetches.length > 0);
+  for (const { url, options } of stats.fetches) {
+    assert.ok(!url.includes('AIza-test-key'));
+    assert.equal(options.headers['x-goog-api-key'], 'AIza-test-key');
+  }
+
+  gas.saveConfigSettingsFromAdmin(PASSWORD, { clearGeminiApiKey: true });
+  assert.equal(gas.getGeminiApiKey_(), '');
+  assert.equal(props.getProperty('GEMINI_API_KEY'), null);
+});

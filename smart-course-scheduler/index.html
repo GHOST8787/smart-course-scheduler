@@ -8087,7 +8087,7 @@ function saveStudentSettings() {
         google.script.run.withSuccessHandler(function(res) {
             hideAdminMask();
             if (res && res.success) {
-                showToast(currentLang === 'zh' ? "✅ 全面排課、行事曆與帳單同步已成功完成！" : "✅ Full schedule, calendar, and billing sync completed!", "success");
+                showToast(currentLang === 'zh' ? "✅ 排課與帳單同步已完成，行事曆會在背景更新。" : "✅ Schedule and billing synced. The calendar will update in the background.", "success");
                 switchToTeacherAdminView();
                 refreshPage();
             } else {

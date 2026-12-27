@@ -7,8 +7,8 @@ const source = fs.readFileSync(new URL('../smart-course-scheduler/Code.gs', impo
 
 const colToNum = (letters) => [...letters].reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0);
 
-export function createEnv(sheetsData = {}) {
-  const stats = { reads: 0, mails: [], failMail: false };
+export function createEnv(sheetsData = {}, code = source) {
+  const stats = { reads: 0, mails: [], fetches: [], failMail: false };
   let now = Date.now();
 
   class Range {
@@ -29,9 +29,14 @@ export function createEnv(sheetsData = {}) {
     }
     setValue(v) { return this.setValues(Array.from({ length: this.nr }, () => Array(this.nc).fill(v))); }
     clearContent() { return this.setValue(''); }
-    getBackground() { return ''; }
-    getFontColor() { return ''; }
-    getBackgrounds() { return Array.from({ length: this.nr }, () => Array(this.nc).fill('')); }
+    getRow() { return this.r; }
+    getColumn() { return this.c; }
+    getLastRow() { return this.r + this.nr - 1; }
+    getLastColumn() { return this.c + this.nc - 1; }
+    getSheet() { return this.sheet; }
+    getBackground() { return this.getBackgrounds()[0][0]; }
+    getFontColor() { return this.getBackgrounds()[0][0]; }
+    getBackgrounds() { stats.reads++; return Array.from({ length: this.nr }, () => Array(this.nc).fill('')); }
     getFontColors() { return this.getBackgrounds(); }
   }
   // 沒模擬到的格式化方法（顏色、字型…）一律略過
@@ -94,12 +99,17 @@ export function createEnv(sheetsData = {}) {
 
   let triggers = [];
   // 跟真實環境一樣不可重入：同一把鎖沒釋放就再拿會失敗
-  let locked = false;
-  const lock = {
-    waitLock() { if (locked) throw new Error('Lock timeout'); locked = true; },
-    tryLock() { if (locked) return false; return (locked = true); },
-    releaseLock() { locked = false; },
+  const makeLock = () => {
+    let locked = false;
+    return {
+      waitLock() { if (locked) throw new Error('Lock timeout'); locked = true; },
+      tryLock() { if (locked) return false; return (locked = true); },
+      releaseLock() { locked = false; },
+    };
   };
+  const scriptLock = makeLock();
+  const userLock = makeLock();
+  const bytes = (b) => Buffer.from(b);
 
   const context = vm.createContext({
     console,
@@ -107,10 +117,21 @@ export function createEnv(sheetsData = {}) {
     SpreadsheetApp: { getActiveSpreadsheet: () => ss, flush() {}, getUi() { throw new Error('no UI in web app'); } },
     CacheService: { getScriptCache: () => cache },
     PropertiesService: { getScriptProperties: () => props, getDocumentProperties: () => props, getUserProperties: () => props },
-    LockService: { getScriptLock: () => lock },
+    LockService: { getScriptLock: () => scriptLock, getUserLock: () => userLock },
     LanguageApp: { translate: (s) => s },
     Session: { getScriptTimeZone: () => 'Asia/Taipei' },
-    Utilities: { getUuid: () => crypto.randomUUID(), formatDate: (d) => d.toISOString(), sleep() {} },
+    Utilities: {
+      getUuid: () => crypto.randomUUID(), formatDate: (d) => d.toISOString(), sleep() {},
+      newBlob: (text) => ({ getBytes: () => [...Buffer.from(text)] }),
+      computeHmacSha256Signature: (value, key) => [...crypto.createHmac('sha256', bytes(key)).update(bytes(value)).digest()],
+      base64Encode: (b) => bytes(b).toString('base64'),
+    },
+    UrlFetchApp: {
+      fetch: (url, options) => {
+        stats.fetches.push({ url, options });
+        return { getResponseCode: () => 500, getContentText: () => '{}' };
+      },
+    },
     GmailApp: {
       getAliases: () => [],
       sendEmail(to, subject, body) { if (stats.failMail) throw new Error('mail down'); stats.mails.push({ to, subject, body }); },
@@ -128,7 +149,7 @@ export function createEnv(sheetsData = {}) {
       createHtmlOutputFromFile: () => { const o = { setTitle: () => o, setXFrameOptionsMode: () => o }; return o; },
     },
   });
-  vm.runInContext(source, context);
+  vm.runInContext(code, context);
 
   return {
     gas: context, stats, props,

@@ -92,6 +92,53 @@ function hasSheetTabColor_(sh) {
   return false;
 }
 
+// 同一次執行內，Config 與課程價目只讀一次。每次執行都是全新的記憶體，不會跨請求留舊資料；
+// 寫入這兩張表之後要呼叫 clearSheetSnapshots_()，否則同一次執行會讀到舊值。
+var CONFIG_SNAPSHOTS_ = {};
+var PRICING_SNAPSHOTS_ = {};
+
+function clearSheetSnapshots_() {
+  CONFIG_SNAPSHOTS_ = {};
+  PRICING_SNAPSHOTS_ = {};
+  GLOBAL_TRANS_CACHE_ = null;
+}
+
+function readConfigValues_(ss, configSheet) {
+  var id = ss.getId();
+  if (!CONFIG_SNAPSHOTS_[id]) {
+    ensureConfigRows_(configSheet);
+    CONFIG_SNAPSHOTS_[id] = configSheet.getRange(1, 1, 32, Math.max(configSheet.getLastColumn(), 2)).getValues();
+  }
+  return CONFIG_SNAPSHOTS_[id];
+}
+
+function readPricingValues_(ss) {
+  var id = ss.getId();
+  if (!PRICING_SNAPSHOTS_[id]) {
+    var sheet = getSystemSheet_(ss, "CoursePricing");
+    PRICING_SNAPSHOTS_[id] = (sheet && sheet.getLastRow() >= 1) ? sheet.getDataRange().getValues() : [];
+  }
+  return PRICING_SNAPSHOTS_[id];
+}
+
+function getConfigForRules_(targetSs) {
+  var ss = targetSs || SpreadsheetApp.getActiveSpreadsheet();
+  var configSheet = getSystemSheet_(ss, "Config");
+  if (!configSheet) { getYearAndMonth(ss); configSheet = getSystemSheet_(ss, "Config"); }
+  return readConfigValues_(ss, configSheet);
+}
+
+// Config 的規則是橫向成對的兩列：上列課程名稱、下列數值
+function readConfigRulePairs_(targetSs, nameRow) {
+  var values = getConfigForRules_(targetSs);
+  var pairs = [];
+  for (var c = 1; c < values[nameRow - 1].length; c++) {
+    var name = String(values[nameRow - 1][c]).trim();
+    if (name) pairs.push({ name: name, value: values[nameRow][c] });
+  }
+  return pairs;
+}
+
 function ensureConfigRows_(configSheet) {
   if (!configSheet) return;
   var maxRows = configSheet.getMaxRows();
@@ -477,15 +524,7 @@ var GLOBAL_TRANS_CACHE_ = null;
 
 function getDynamicCourseTranslationMap_(targetSs, optPricingValues) {
   var ss = targetSs || SpreadsheetApp.getActiveSpreadsheet();
-  var data = optPricingValues;
-  if (!data) {
-    var pricingSheet = getSystemSheet_(ss, "CoursePricing");
-    if (!pricingSheet || pricingSheet.getLastRow() < 2) {
-      data = [];
-    } else {
-      data = pricingSheet.getDataRange().getValues();
-    }
-  }
+  var data = optPricingValues || readPricingValues_(ss);
   var map = {
     zhToEn: {},
     enToZh: {},
@@ -568,6 +607,9 @@ function onEdit(e) {
   if (sheetKey === "signups" || sheetKey === "signup" || sheetKey === "coursepricing" || sheetKey === "mastertimetable" || 
       sheetKey === "config" || sheetKey === "leaves" || sheetKey === "leave" || sheetKey === "paymentrecords" || sheetKey === "paymentrecord" || 
       sheetKey === "registrationsuccessful" || sheetKey === "成功" || sheetKey === "reports" || sheetKey === "report") {
+    if (sheetKey === "config") {
+      try { protectEditedSecrets_(range); } catch (secretErr) { Logger.log("onEdit 保護密碼金鑰略過: " + secretErr.toString()); }
+    }
     try {
       GLOBAL_TRANS_CACHE_ = null;
       syncWeeklyStatus(false);
@@ -613,7 +655,8 @@ function syncSpreadsheetTimezone_(targetSs) {
 
   if (!configSheet) return actualSsTz;
 
-  var cellVal = configSheet.getRange("B22").getValue();
+  var configValues = readConfigValues_(ss, configSheet);
+  var cellVal = configValues[21][1];
   var configTz = cellVal ? String(cellVal).trim() : "";
 
   if (configTz && configTz !== actualSsTz) {
@@ -622,13 +665,16 @@ function syncSpreadsheetTimezone_(targetSs) {
       actualSsTz = configTz;
     } catch(e) {
       configSheet.getRange("B22").setValue(actualSsTz);
+      configValues[21][1] = actualSsTz;
     }
   } else if (!configTz) {
     configSheet.getRange("B22").setValue(actualSsTz);
+    configValues[21][1] = actualSsTz;
   }
 
-  if (configSheet.getRange("A22").getValue() !== "試算表時區(自動連動)") {
+  if (configValues[21][0] !== "試算表時區(自動連動)") {
     configSheet.getRange("A22").setValue("試算表時區(自動連動)").setFontWeight("bold");
+    configValues[21][0] = "試算表時區(自動連動)";
   }
 
   return actualSsTz;
@@ -736,7 +782,7 @@ function getYearAndMonth(targetSs) {
     [16, "自動備份(天(如果是0不備份))", 0],
     [17, "停止選課日(含)yyyy/mm/dd", ""],
     [18, "", ""],
-    [19, "👑老師管理控制台密碼", isPrimarySs ? generateAdminPassword_() : ""],
+    [19, "👑老師管理控制台密碼", ""],
     [20, "跑馬燈公告", "📢 歡迎選課！請務必確認上課時段與個人資料，送出後將即時同步至排課系統。"],
     [21, "Gemini API Key", ""],
     [22, "試算表時區(自動連動)", ssTz],
@@ -760,12 +806,13 @@ function getYearAndMonth(targetSs) {
       var item = checkRows[ir];
       initValues.push([item[1] || "", (item[0] !== 1 && item[0] !== 2 && item[2] !== "") ? item[2] : ""]);
     }
+    if (isPrimarySs) initValues[18][1] = getDefaultPasswordCell_();
     configSheet.getRange(1, 1, 32, 2).setValues(initValues);
     configSheet.getRange("A1:A32").setFontWeight("bold");
     configSheet.autoResizeColumns(1, 2);
   } else {
     ensureConfigRows_(configSheet);
-    var existingVals = configSheet.getRange(1, 1, 32, 2).getValues();
+    var existingVals = readConfigValues_(ss, configSheet);
     var hasChanges = false;
     for (var ci = 0; ci < checkRows.length; ci++) {
       var cItem = checkRows[ci];
@@ -786,11 +833,11 @@ function getYearAndMonth(targetSs) {
           existingVals[ci][0] = cLabel;
           hasChanges = true;
         }
-        if (cItem[0] !== 1 && cItem[0] !== 2 && cItem[0] !== 19 && (curB === "" || curB === null || curB === undefined) && cDef !== "") {
+        if (cItem[0] !== 1 && cItem[0] !== 2 && (curB === "" || curB === null || curB === undefined) && cDef !== "") {
           existingVals[ci][1] = cDef;
           hasChanges = true;
-        } else if (cItem[0] === 19 && isPrimarySs && (curB === "" || curB === null || curB === undefined) && cDef !== "") {
-          existingVals[ci][1] = cDef;
+        } else if (cItem[0] === 19 && isPrimarySs && (curB === "" || curB === null || curB === undefined)) {
+          existingVals[ci][1] = getDefaultPasswordCell_();
           hasChanges = true;
         }
       }
@@ -800,12 +847,12 @@ function getYearAndMonth(targetSs) {
       hasChanges = true;
     }
     if (hasChanges) {
-      configSheet.getRange(1, 1, 32, 2).setValues(existingVals);
+      configSheet.getRange(1, 1, 32, 2).setValues(existingVals.map(function(row) { return row.slice(0, 2); }));
       configSheet.getRange("A1:A32").setFontWeight("bold");
     }
   }
 
-  var finalCfg = configSheet.getRange(1, 2, 32, 1).getValues();
+  var finalCfg = readConfigValues_(ss, configSheet).map(function(row) { return [row[1]]; });
   var rawStart = finalCfg[0][0];
   var rawEnd = finalCfg[1][0];
 
@@ -963,10 +1010,10 @@ function getPrevSeasonMeta_(targetSs) {
   var endRaw = "";
 
   if (configSheet) {
-    ensureConfigRows_(configSheet);
-    prevId = extractSpreadsheetIdFromRaw_(configSheet.getRange("B28").getValue());
-    startRaw = configSheet.getRange("B29").getValue();
-    endRaw = configSheet.getRange("B30").getValue();
+    var configValues = readConfigValues_(ss, configSheet);
+    prevId = extractSpreadsheetIdFromRaw_(configValues[27][1]);
+    startRaw = configValues[28][1];
+    endRaw = configValues[29][1];
   }
 
   if (isPrimarySs && (!prevId || !startRaw || !endRaw)) {
@@ -1004,6 +1051,7 @@ function setPrevSeasonMeta_(ss, prevSsId, startYmd, endYmd) {
       ["上一季結束日(yyyy/mm/dd)", String(endYmd || "").trim()]
     ]);
     configSheet.getRange("A28:A30").setFontWeight("bold");
+    clearSheetSnapshots_();
   }
   try {
     var props = PropertiesService.getScriptProperties();
@@ -1019,6 +1067,7 @@ function clearPrevSeasonMeta_(ss) {
   if (configSheet) {
     ensureConfigRows_(configSheet);
     configSheet.getRange("B28:B30").clearContent();
+    clearSheetSnapshots_();
   }
   try {
     var props = PropertiesService.getScriptProperties();
@@ -1175,6 +1224,67 @@ function generateAdminPassword_() {
   return Utilities.getUuid().replace(/-/g, "").slice(0, 16);
 }
 
+// ==========================================
+// 密碼與金鑰保護：試算表不留明文
+// 密碼只存加鹽雜湊（無法還原），Gemini 金鑰存在指令碼屬性。
+// 老師仍可在 Config!B19、B21 直接輸入新的值，系統收下後會把儲存格換成提示文字。
+// ==========================================
+var SECRET_SAVED_NOTE_ = "（已安全保存，要更換請直接在此輸入新的）";
+var ADMIN_PASSWORD_HASH_KEY_ = "ADMIN_PASSWORD_HASH";
+var GEMINI_API_KEY_PROP_ = "GEMINI_API_KEY";
+var ADMIN_PASSWORD_HASH_ROUNDS_ = 1000;
+
+function hashAdminPassword_(password, salt, rounds) {
+  var key = Utilities.newBlob(password).getBytes();
+  var block = Utilities.newBlob(salt).getBytes();
+  for (var i = 0; i < rounds; i++) block = Utilities.computeHmacSha256Signature(block, key);
+  return Utilities.base64Encode(block);
+}
+
+function saveAdminPassword_(password, configSheet) {
+  var salt = Utilities.getUuid();
+  var stored = { salt: salt, rounds: ADMIN_PASSWORD_HASH_ROUNDS_, hash: hashAdminPassword_(password, salt, ADMIN_PASSWORD_HASH_ROUNDS_) };
+  PropertiesService.getScriptProperties().setProperty(ADMIN_PASSWORD_HASH_KEY_, JSON.stringify(stored));
+  configSheet.getRange("B19").setValue(SECRET_SAVED_NOTE_);
+  clearSheetSnapshots_();
+}
+
+// 全新安裝時給一組隨機密碼並先顯示在 B19，老師第一次登入後才換成雜湊
+function getDefaultPasswordCell_() {
+  var hasHash = !!PropertiesService.getScriptProperties().getProperty(ADMIN_PASSWORD_HASH_KEY_);
+  return hasHash ? SECRET_SAVED_NOTE_ : generateAdminPassword_();
+}
+
+function getGeminiApiKey_() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var configSheet = getSystemSheet_(ss, "Config");
+  if (!configSheet) return "";
+  var props = PropertiesService.getScriptProperties();
+  var cell = String(configSheet.getRange("B21").getValue() || "").trim();
+  if (cell === SECRET_SAVED_NOTE_) return props.getProperty(GEMINI_API_KEY_PROP_) || "";
+  if (!cell) {
+    props.deleteProperty(GEMINI_API_KEY_PROP_); // 清空儲存格代表移除金鑰
+    return "";
+  }
+  props.setProperty(GEMINI_API_KEY_PROP_, cell);
+  configSheet.getRange("B21").setValue(SECRET_SAVED_NOTE_);
+  clearSheetSnapshots_();
+  return cell;
+}
+
+// 老師在試算表輸入新密碼或金鑰時，立即收走明文
+function protectEditedSecrets_(range) {
+  if (range.getColumn() > 2 || range.getLastColumn() < 2) return;
+  var covers = function(row) { return range.getRow() <= row && range.getLastRow() >= row; };
+  if (covers(19)) {
+    var password = getTeacherAdminPassword_();
+    if (password && password !== SECRET_SAVED_NOTE_ && password !== LEGACY_DEFAULT_ADMIN_PASSWORD_) {
+      saveAdminPassword_(password, range.getSheet());
+    }
+  }
+  if (covers(21)) getGeminiApiKey_();
+}
+
 function getTeacherAdminPassword_() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var configSheet = getSystemSheet_(ss, "Config");
@@ -1193,11 +1303,21 @@ function checkAdminPassword_(input) {
     return { success: false, message: "密碼錯誤次數過多，請 10 分鐘後再試。" };
   }
 
-  var correctPwd = getTeacherAdminPassword_();
-  if (!correctPwd || correctPwd === LEGACY_DEFAULT_ADMIN_PASSWORD_) {
+  var cellPwd = getTeacherAdminPassword_();
+  var isPlainText = !!cellPwd && cellPwd !== SECRET_SAVED_NOTE_;
+  var stored = isPlainText ? null : PropertiesService.getScriptProperties().getProperty(ADMIN_PASSWORD_HASH_KEY_);
+  if ((!isPlainText && !stored) || cellPwd === LEGACY_DEFAULT_ADMIN_PASSWORD_) {
     return { success: false, message: "尚未設定安全的管理員密碼，請老師開啟試算表，在 Config!B19 填入新密碼後再登入。" };
   }
-  if (input === correctPwd) return { success: true };
+  if (isPlainText) {
+    if (input === cellPwd) {
+      saveAdminPassword_(cellPwd, getSystemSheet_(SpreadsheetApp.getActiveSpreadsheet(), "Config"));
+      return { success: true };
+    }
+  } else {
+    var saved = JSON.parse(stored);
+    if (hashAdminPassword_(input, saved.salt, saved.rounds) === saved.hash) return { success: true };
+  }
 
   // 過期的登入 token（UUID）不是猜密碼，不計入次數
   var isExpiredToken = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(input);
@@ -1269,89 +1389,44 @@ function verifyTeacherPassword(pwd) {
 }
 
 function getLeaveRuleHours(targetSs) {
-  var ss = targetSs || SpreadsheetApp.getActiveSpreadsheet();
-  var configSheet = getSystemSheet_(ss, "Config");
-  if (!configSheet) { getYearAndMonth(ss); configSheet = getSystemSheet_(ss, "Config"); }
-  ensureConfigRows_(configSheet);
-  var hours = configSheet.getRange("B3").getValue();
-  return parseFloat(hours) || 24;
+  return parseFloat(getConfigForRules_(targetSs)[2][1]) || 24;
 }
 
 function getSelectionRuleHours(targetSs) {
-  var ss = targetSs || SpreadsheetApp.getActiveSpreadsheet();
-  var configSheet = getSystemSheet_(ss, "Config");
-  if (!configSheet) { getYearAndMonth(ss); configSheet = getSystemSheet_(ss, "Config"); }
-  ensureConfigRows_(configSheet);
-  var hours = configSheet.getRange("B4").getValue();
-  return parseFloat(hours) || 24;
+  return parseFloat(getConfigForRules_(targetSs)[3][1]) || 24;
 }
 
 function getConsecutiveDiscountRules(targetSs, customTransMap) {
-  var ss = targetSs || SpreadsheetApp.getActiveSpreadsheet();
-  var configSheet = getSystemSheet_(ss, "Config");
-  if (!configSheet) { getYearAndMonth(ss); configSheet = getSystemSheet_(ss, "Config"); }
-  ensureConfigRows_(configSheet);
-  var lastColumn = Math.max(configSheet.getLastColumn(), 2);
-  var courseNames = configSheet.getRange(5, 2, 1, lastColumn - 1).getDisplayValues()[0];
-  var rates = configSheet.getRange(6, 2, 1, lastColumn - 1).getValues()[0];
   var rules = [];
-
-  for (var i = 0; i < courseNames.length; i++) {
-    var courseName = courseNames[i] ? courseNames[i].toString().trim() : "";
-    if (!courseName) continue;
-    var rate = parseFloat(rates[i]);
-    if (!isNaN(rate) && rate > 0) {
-      rules.push({ courseName: normalizeCourseNameForRule(courseName, customTransMap), displayCourseName: courseName, rate: rate });
-    }
-  }
+  readConfigRulePairs_(targetSs, 5).forEach(function(pair) {
+    var rate = parseFloat(pair.value);
+    if (rate > 0) rules.push({ courseName: normalizeCourseNameForRule(pair.name, customTransMap), displayCourseName: pair.name, rate: rate });
+  });
   return rpcSafe_(rules);
 }
 
 function getBuyFreeRules(targetSs, customTransMap) {
-  var ss = targetSs || SpreadsheetApp.getActiveSpreadsheet();
-  var configSheet = getSystemSheet_(ss, "Config");
-  if (!configSheet) { getYearAndMonth(ss); configSheet = getSystemSheet_(ss, "Config"); }
-  ensureConfigRows_(configSheet);
-  var lastColumn = Math.max(configSheet.getLastColumn(), 2);
-  var courseNames = configSheet.getRange(7, 2, 1, lastColumn - 1).getDisplayValues()[0];
-  var buyCounts = configSheet.getRange(8, 2, 1, lastColumn - 1).getValues()[0];
   var rules = [];
-
-  for (var i = 0; i < courseNames.length; i++) {
-    var courseName = courseNames[i] ? courseNames[i].toString().trim() : "";
-    if (!courseName) continue;
-    var buyCount = parseInt(buyCounts[i], 10);
-    if (!isNaN(buyCount) && buyCount > 0) {
-      rules.push({ courseName: normalizeCourseNameForRule(courseName, customTransMap), displayCourseName: courseName, buyCount: buyCount });
-    }
-  }
+  readConfigRulePairs_(targetSs, 7).forEach(function(pair) {
+    var buyCount = parseInt(pair.value, 10);
+    if (buyCount > 0) rules.push({ courseName: normalizeCourseNameForRule(pair.name, customTransMap), displayCourseName: pair.name, buyCount: buyCount });
+  });
   return rpcSafe_(rules);
 }
 
 function getCourseCapacityRules(targetSs, customTransMap) {
-  var ss = targetSs || SpreadsheetApp.getActiveSpreadsheet();
-  var configSheet = getSystemSheet_(ss, "Config");
-  if (!configSheet) { getYearAndMonth(ss); configSheet = getSystemSheet_(ss, "Config"); }
-  ensureConfigRows_(configSheet);
-  var lastColumn = Math.max(configSheet.getLastColumn(), 2);
-  var courseNames = configSheet.getRange(9, 2, 1, lastColumn - 1).getDisplayValues()[0];
-  var capacities = configSheet.getRange(10, 2, 1, lastColumn - 1).getValues()[0];
   var rules = [];
-
-  for (var i = 0; i < courseNames.length; i++) {
-    var courseName = courseNames[i] ? courseNames[i].toString().trim() : "";
-    if (!courseName) continue;
-    var cap = parseInt(capacities[i], 10);
-    if (!isNaN(cap) && cap > 0) {
-      rules.push({ courseName: normalizeCourseNameForRule(courseName, customTransMap), displayCourseName: courseName, capacity: cap });
-    }
-  }
+  readConfigRulePairs_(targetSs, 9).forEach(function(pair) {
+    var capacity = parseInt(pair.value, 10);
+    if (capacity > 0) rules.push({ courseName: normalizeCourseNameForRule(pair.name, customTransMap), displayCourseName: pair.name, capacity: capacity });
+  });
   return rpcSafe_(rules);
 }
 
 function getCourseCapacityStatusForJson() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var capacityRules = getCourseCapacityRules();
+  if (capacityRules.length === 0) return [];
   var studentsSheet = getSystemSheet_(ss, "ClassStudents");
   var courseStudents = {};
   var slotCourseStudents = {};
@@ -1361,8 +1436,8 @@ function getCourseCapacityStatusForJson() {
     var lastColumn = studentsSheet.getLastColumn();
 
     if (lastRow >= 2 && lastColumn >= 2) {
-      var headers = studentsSheet.getRange(1, 1, 1, lastColumn).getDisplayValues()[0];
-      var cellValues = studentsSheet.getRange(2, 1, lastRow - 1, lastColumn).getDisplayValues();
+      var cellValues = studentsSheet.getRange(1, 1, lastRow, lastColumn).getDisplayValues();
+      var headers = cellValues.shift();
 
       for (var r = 0; r < cellValues.length; r++) {
         if (!cellValues[r]) continue;
@@ -1441,10 +1516,11 @@ function getCalendarConfig_(targetSs) {
   var configSheet = getSystemSheet_(ss, "Config");
   if (!configSheet) { getYearAndMonth(ss); configSheet = getSystemSheet_(ss, "Config"); }
 
-  var teacherGmail = configSheet.getRange("B12").getValue();
+  var configValues = readConfigValues_(ss, configSheet);
+  var teacherGmail = configValues[11][1];
   teacherGmail = teacherGmail ? teacherGmail.toString().trim().toLowerCase() : "";
 
-  var rawEnabled = configSheet.getRange("B13").getValue();
+  var rawEnabled = configValues[12][1];
   var enabled = rawEnabled === true || String(rawEnabled).trim().toLowerCase() === "true";
 
   var timeZone = syncSpreadsheetTimezone_(ss);
@@ -1944,7 +2020,49 @@ function migrateCalendarPropsToPrevSeason_(oldPrevId, newPrevId) {
   }
 }
 
+// ==========================================
+// 行事曆背景同步：課表變動時只排隊，由一次性觸發器執行，選課不必等 Google 日曆
+// ==========================================
+function queueCalendarSync_(ss) {
+  var config = getCalendarConfig_(ss);
+  if (!config.enabled || !config.teacherGmail) return;
+  try {
+    scheduleOnce_("processCalendarSync", 5000);
+  } catch (e) {
+    // 直接改試算表觸發的 onEdit 沒有權限建立觸發器，改由每 6 小時的排程補上
+    Logger.log("行事曆背景同步未能排入: " + e.toString());
+  }
+}
+
+// 日曆同步可能很久，用 UserLock 互斥，不佔用選課的 ScriptLock
+function withCalendarLock_(waitMs, fn) {
+  var lock = LockService.getUserLock();
+  lock.waitLock(waitMs);
+  try {
+    return fn();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function processCalendarSync() {
+  // 先刪觸發器再讀課表：同步期間若又有變動，會重新排一次，不會漏掉
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    deleteTriggersFor_("processCalendarSync");
+  } finally {
+    lock.releaseLock();
+  }
+  var res = withCalendarLock_(60000, function() { return syncTeacherCalendar_(false); });
+  if (res && !res.success) Logger.log("行事曆背景同步失敗: " + res.message);
+}
+
 function executeForceResyncCalendarCore_() {
+  return withCalendarLock_(30000, forceResyncCalendar_);
+}
+
+function forceResyncCalendar_() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var activeTz = syncSpreadsheetTimezone_(ss);
   var config = getCalendarConfig_(ss);
@@ -2344,7 +2462,7 @@ function syncPreviousSeasonBalancesFromAdmin(pwd) {
     var prevSs = SpreadsheetApp.openById(prevMeta.spreadsheetId);
     syncWeeklyStatusCore_(false, prevSs);
     var syncRes = syncPrevSeasonBalancesToCurrent_(ss, prevSs, null);
-    calculateStudentBilling(ss);
+    calculateStudentBilling_(ss);
 
     // 強制重新比對並更新上一季 Google 行事曆（確保退課／請假與名單變動同步反映至日曆）
     var calRes = syncTeacherCalendar_(true, prevSs);
@@ -2403,6 +2521,7 @@ function syncWeeklyStatus(isFullSync) {
 function syncWeeklyStatusCore_(isFullSync, targetSs) {
   var ss = targetSs || SpreadsheetApp.getActiveSpreadsheet();
   var isPrimarySs = (ss.getId() === SpreadsheetApp.getActiveSpreadsheet().getId());
+  clearSheetSnapshots_();
   if (isPrimarySs) clearTimetableCache_();
   var transMap = getDynamicCourseTranslationMap_(ss);
   
@@ -2459,9 +2578,10 @@ function syncWeeklyStatusCore_(isFullSync, targetSs) {
   }
 
   var signups = [];
+  var signupData = null;
   var signupSheet = getSystemSheet_(ss, "Signups");
   if (signupSheet && signupSheet.getLastRow() > 1) {
-    var signupData = signupSheet.getDataRange().getValues();
+    signupData = signupSheet.getDataRange().getValues();
     var needUpdateSignups = false;
 
     for (var i = 1; i < signupData.length; i++) {
@@ -2663,14 +2783,16 @@ function syncWeeklyStatusCore_(isFullSync, targetSs) {
   SpreadsheetApp.flush();
   if (isPrimarySs) clearTimetableCache_();
 
-  syncTeacherCalendar_(false, ss);
-  calculateStudentBilling(ss);
+  if (isPrimarySs) queueCalendarSync_(ss);
+  else syncTeacherCalendar_(false, ss);
+  calculateStudentBilling_(ss, signupData);
 }
 
 // ==========================================
 // 3. 智慧計費引擎
 // ==========================================
-function calculateStudentBilling(targetSs) {
+// optSignupData：呼叫端剛讀過的 Signups 內容，有給就不重讀
+function calculateStudentBilling_(targetSs, optSignupData) {
   var ss = targetSs || SpreadsheetApp.getActiveSpreadsheet();
   var transMap = getDynamicCourseTranslationMap_(ss);
 
@@ -2695,8 +2817,8 @@ function calculateStudentBilling(targetSs) {
   var studentEmailMap = {};       
   var officialStudentNameMap = {}; 
   
-  if (regSheet && regSheet.getLastRow() > 1) {
-    var regData = regSheet.getDataRange().getValues();
+  var regData = (regSheet && regSheet.getLastRow() > 1) ? regSheet.getDataRange().getValues() : [];
+  if (regData.length > 1) {
     for (var ri = 1; ri < regData.length; ri++) {
       var rName = regData[ri][0] ? regData[ri][0].toString().trim() : "";
       var rEmail = regData[ri][1] ? regData[ri][1].toString().trim() : "";
@@ -2709,7 +2831,7 @@ function calculateStudentBilling(targetSs) {
   }
 
   if (signupSheet && signupSheet.getLastRow() >= 1) {
-    var signupData = signupSheet.getRange(1, 1, signupSheet.getLastRow(), 5).getValues();
+    var signupData = optSignupData || signupSheet.getRange(1, 1, signupSheet.getLastRow(), 5).getValues();
     for (var i = 1; i < signupData.length; i++) {
       var name = signupData[i][1] ? signupData[i][1].toString().trim() : "";
       var email = signupData[i][2] ? signupData[i][2].toString().trim() : "";
@@ -2807,8 +2929,7 @@ function calculateStudentBilling(targetSs) {
   }
 
   var rolloverMap = {};
-  if (regSheet && regSheet.getLastRow() > 1) {
-    var regData = regSheet.getDataRange().getValues();
+  if (regData.length > 1) {
     for (var ri = 1; ri < regData.length; ri++) {
       var rName = regData[ri][0] ? regData[ri][0].toString().trim() : "";
       var rBal = parseFloat(regData[ri][5]);
@@ -2835,10 +2956,9 @@ function calculateStudentBilling(targetSs) {
     }
   }
 
-  if (regSheet && regSheet.getLastRow() > 1) {
-    var fullRegData = regSheet.getDataRange().getValues();
-    for (var fri = 1; fri < fullRegData.length; fri++) {
-      var rawRegName = fullRegData[fri][0] ? fullRegData[fri][0].toString().trim() : "";
+  if (regData.length > 1) {
+    for (var fri = 1; fri < regData.length; fri++) {
+      var rawRegName = regData[fri][0] ? regData[fri][0].toString().trim() : "";
       if (rawRegName) {
         var normRegKey = normalizeRegistrationName(rawRegName);
         var stdName = officialStudentNameMap[normRegKey] || rawRegName;
@@ -2959,10 +3079,7 @@ function calculateStudentBilling(targetSs) {
 
 function buildCourseRateMapFromPricing(ss, customTransMap) {
   var rateMap = {};
-  var pricingSheet = getSystemSheet_(ss, "CoursePricing");
-  if (!pricingSheet || pricingSheet.getLastRow() < 2) return rateMap;
-  
-  var data = pricingSheet.getDataRange().getValues();
+  var data = readPricingValues_(ss);
 
   for (var i = 1; i < data.length; i++) {
     if (!data[i]) continue;
@@ -3621,8 +3738,7 @@ function buildTimetableData_() {
     var yearConfig = ensureMasterTimetableAndPricingSheets_();
     var masterSheet = getSystemSheet_(ss, "MasterTimetable");
     var statusSheet = getSystemSheet_(ss, "ClassStatus");
-    var pricingSheet = getSystemSheet_(ss, "CoursePricing");
-    var rawPricingValues = (pricingSheet && pricingSheet.getLastRow() >= 1) ? pricingSheet.getDataRange().getValues() : null;
+    var rawPricingValues = readPricingValues_(ss);
     var transMap = getDynamicCourseTranslationMap_(ss, rawPricingValues || []);
     GLOBAL_TRANS_CACHE_ = transMap;
 
@@ -3654,15 +3770,13 @@ function buildTimetableData_() {
 
     if (masterSheet && lastRow >= 2 && lastColumn >= 2) {
       headers = masterSheet.getRange(1, 2, 1, lastColumn - 1).getDisplayValues()[0].map(function(h) { return String(h || "").trim(); });
-      var col1Range = masterSheet.getRange(2, 1, lastRow - 1, 1);
-      timeSlots = col1Range.getDisplayValues().map(function(row) { return String(row[0] || "").trim(); });
-      timeSlotBackgrounds = col1Range.getBackgrounds().map(function(r) { return r[0]; });
-      timeSlotFontColors = col1Range.getFontColors().map(function(r) { return r[0]; });
+      var firstColumn = masterSheet.getRange(1, 1, lastRow, 1);
+      timeSlots = firstColumn.getDisplayValues().slice(1).map(function(row) { return String(row[0] || "").trim(); });
+      timeSlotBackgrounds = firstColumn.getBackgrounds().map(function(r) { return r[0]; });
+      timeSlotFontColors = firstColumn.getFontColors().map(function(r) { return r[0]; });
+      headerCornerBackground = timeSlotBackgrounds.shift();
+      headerCornerFontColor = timeSlotFontColors.shift();
       matrix = masterSheet.getRange(2, 2, lastRow - 1, lastColumn - 1).getValues();
-
-      var cornerCell = masterSheet.getRange(1, 1);
-      headerCornerBackground = cornerCell.getBackground();
-      headerCornerFontColor = cornerCell.getFontColor();
     }
 
     var statusMatrix = [];
@@ -3742,6 +3856,8 @@ function buildRegistrationNameIndex_(approvedSheet) {
   return index;
 }
 
+var REGISTRATION_HEADER_CHECKED_ = false;
+
 function ensureRegistrationSheets() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
 
@@ -3763,11 +3879,13 @@ function ensureRegistrationSheets() {
     approved.setFrozenRows(1);
     approved.getRange("A1:I1").setFontWeight("bold").setBackground("#c6f6d5");
     approved.autoResizeColumns(1, 9);
-  } else {
+  } else if (!REGISTRATION_HEADER_CHECKED_) {
     if (approved.getLastColumn() < 9 || String(approved.getRange("I1").getValue()).trim() !== "信件中英文") {
       approved.getRange("I1").setValue("信件中英文").setFontWeight("bold").setBackground("#c6f6d5");
     }
   }
+
+  REGISTRATION_HEADER_CHECKED_ = true;
 
   return { pending: pending, approved: approved };
 }
@@ -3964,7 +4082,12 @@ function submitSignupCore_(formData, isTeacher) {
     }
   }
 
-  var rawCourseName = (formData.classType || "").split(" ($")[0].split(" (")[0].trim();
+  // 計費會採用 Signups 裡的單價，所以單價只認課程價目表，不採用網頁傳來的數字
+  var courseLabel = String(formData.classType || "").replace(/\s*[\(（]?\s*[\$＄][\s\S]*$/, "").trim();
+  var officialRate = buildCourseRateMapFromPricing(ss, transMap)[normalizeCourseNameForRule(courseLabel, transMap)];
+  formData.classType = officialRate ? (courseLabel + " ($" + officialRate + "/hr)") : courseLabel;
+
+  var rawCourseName = courseLabel.split(" (")[0].trim();
   var cleanCourseName = normalizeCourseNameForRule(rawCourseName);
   var targetStudentKey = normalizeRegistrationName(formData.name);
 
@@ -4153,11 +4276,16 @@ var RECEIPT_QUEUE_PREFIX_ = "RECEIPT_QUEUE_";
 var RECEIPT_MAX_ATTEMPTS_ = 3;
 var RECEIPT_BATCH_SIZE_ = 50;
 
-function scheduleReceiptQueue_(delayMs) {
-  var exists = ScriptApp.getProjectTriggers().some(function(t) {
-    return t.getHandlerFunction() === "processReceiptQueue";
+// 同一個背景工作只排一次；呼叫端須持有 ScriptLock，避免重複建立觸發器
+function scheduleOnce_(handler, delayMs) {
+  var exists = ScriptApp.getProjectTriggers().some(function(t) { return t.getHandlerFunction() === handler; });
+  if (!exists) ScriptApp.newTrigger(handler).timeBased().after(delayMs).create();
+}
+
+function deleteTriggersFor_(handler) {
+  ScriptApp.getProjectTriggers().forEach(function(t) {
+    if (t.getHandlerFunction() === handler) ScriptApp.deleteTrigger(t);
   });
-  if (!exists) ScriptApp.newTrigger("processReceiptQueue").timeBased().after(delayMs).create();
 }
 
 function queueSignupReceipt_(formData, successfulSlots) {
@@ -4172,7 +4300,7 @@ function queueSignupReceipt_(formData, successfulSlots) {
     };
     PropertiesService.getScriptProperties()
       .setProperty(RECEIPT_QUEUE_PREFIX_ + new Date().getTime() + "_" + Utilities.getUuid(), JSON.stringify(job));
-    scheduleReceiptQueue_(1000);
+    scheduleOnce_("processReceiptQueue", 1000);
   } finally {
     lock.releaseLock();
   }
@@ -4186,15 +4314,13 @@ function processReceiptQueue() {
   var lock = LockService.getScriptLock();
   lock.waitLock(30000);
   try {
-    ScriptApp.getProjectTriggers().forEach(function(t) {
-      if (t.getHandlerFunction() === "processReceiptQueue") ScriptApp.deleteTrigger(t);
-    });
+    deleteTriggersFor_("processReceiptQueue");
     var keys = props.getKeys().filter(function(k) { return k.indexOf(RECEIPT_QUEUE_PREFIX_) === 0; }).sort();
     keys.slice(0, RECEIPT_BATCH_SIZE_).forEach(function(key) {
       jobs.push({ key: key, data: JSON.parse(props.getProperty(key)) });
       props.deleteProperty(key);
     });
-    if (keys.length > RECEIPT_BATCH_SIZE_) scheduleReceiptQueue_(60000);
+    if (keys.length > RECEIPT_BATCH_SIZE_) scheduleOnce_("processReceiptQueue", 60000);
   } finally {
     lock.releaseLock();
   }
@@ -4214,7 +4340,7 @@ function processReceiptQueue() {
   lock.waitLock(30000);
   try {
     retries.forEach(function(job) { props.setProperty(job.key, JSON.stringify(job.data)); });
-    scheduleReceiptQueue_(5 * 60 * 1000);
+    scheduleOnce_("processReceiptQueue", 5 * 60 * 1000);
   } finally {
     lock.releaseLock();
   }
@@ -4289,13 +4415,7 @@ function sendSignupReceipt_(formData) {
 }
 
 function parseSelectionWithGemini(userPrompt) {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var configSheet = getSystemSheet_(ss, "Config");
-  var apiKey = "";
-  if (configSheet) {
-    apiKey = String(configSheet.getRange("B21").getValue() || "").trim();
-  }
-  
+  var apiKey = getGeminiApiKey_();
   if (!apiKey) {
     return { success: false, message: "後台尚未設定 Gemini API Key，請至 Config!B21 設定。" };
   }
@@ -4366,8 +4486,8 @@ function parseSelectionWithGemini(userPrompt) {
   ];
 
   try {
-    var listUrl = "https://generativelanguage.googleapis.com/v1beta/models?key=" + apiKey;
-    var listRes = UrlFetchApp.fetch(listUrl, { muteHttpExceptions: true });
+    var listUrl = "https://generativelanguage.googleapis.com/v1beta/models";
+    var listRes = UrlFetchApp.fetch(listUrl, { headers: { "x-goog-api-key": apiKey }, muteHttpExceptions: true });
     if (listRes.getResponseCode() === 200) {
       var listJson = JSON.parse(listRes.getContentText());
       if (listJson.models && Array.isArray(listJson.models)) {
@@ -4393,7 +4513,7 @@ function parseSelectionWithGemini(userPrompt) {
 
   for (var mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
     var modelName = modelsToTry[mIdx];
-    var url = "https://generativelanguage.googleapis.com/v1beta/models/" + modelName + ":generateContent?key=" + apiKey;
+    var url = "https://generativelanguage.googleapis.com/v1beta/models/" + modelName + ":generateContent";
     
     var payload = {
       contents: [
@@ -4414,6 +4534,7 @@ function parseSelectionWithGemini(userPrompt) {
       var options = {
         method: "post",
         contentType: "application/json",
+        headers: { "x-goog-api-key": apiKey },
         payload: JSON.stringify(payload),
         muteHttpExceptions: true
       };
@@ -5227,6 +5348,7 @@ function initNextQuarter() {
     configSheet.getRange("B2").setValue("");
     configSheet.getRange("B17").setValue(""); 
     configSheet.getRange("A18:B18").clearContent();
+    clearSheetSnapshots_();
   }
 
   var totalDays = updateMasterTimetableHeaders(ss);
@@ -5354,6 +5476,7 @@ function initNextQuarterFromAdmin(pwd) {
     configSheet.getRange("B2").setValue("");
     configSheet.getRange("B17").setValue("");
     configSheet.getRange("A18:B18").clearContent();
+    clearSheetSnapshots_();
   }
 
   var totalDays = updateMasterTimetableHeaders(ss);
@@ -5984,7 +6107,7 @@ function submitLeaveFromWeb(formData) {
         if (prevApprovedCount > 0) {
           syncWeeklyStatusCore_(false, prevSs);
           syncPrevSeasonBalancesToCurrent_(ss, prevSs, normalizeRegistrationName(formData.name));
-          calculateStudentBilling(ss);
+          calculateStudentBilling_(ss);
         }
 
         var prevNotified = sendTeacherLeaveNotificationEmail_(ss, {
@@ -6561,7 +6684,7 @@ function getTeacherAdminData(pwd, includePrev) {
       configObj.adminPassword = "";
       configObj.hasAdminPassword = true;
       configObj.marquee = configSheet.getRange("B20").getValue();
-      var rawGeminiKey = String(configSheet.getRange("B21").getValue() || "").trim();
+      var rawGeminiKey = getGeminiApiKey_();
       configObj.geminiApiKey = "";
       configObj.hasGeminiApiKey = !!rawGeminiKey;
       configObj.geminiApiKeyMasked = rawGeminiKey
@@ -6742,7 +6865,7 @@ function updateLeaveStatusFromAdmin(pwd, rowIndex, status, season) {
 
       syncWeeklyStatusCore_(false, prevSs);
       syncPrevSeasonBalancesToCurrent_(ss, prevSs, normalizeRegistrationName(studentNameVal));
-      calculateStudentBilling(ss);
+      calculateStudentBilling_(ss);
 
       return { success: true, status: status, season: "previous" };
     } catch (err) {
@@ -6914,7 +7037,7 @@ function saveConfigSettingsFromAdmin(pwd, configData) {
   if (configData.autoBackupDays !== undefined) configSheet.getRange("B16").setValue(parseFloat(configData.autoBackupDays) || 0);
   if (configData.stopDate !== undefined) configSheet.getRange("B17").setValue(configData.stopDate);
   if (configData.adminPassword !== undefined && String(configData.adminPassword).trim()) {
-    configSheet.getRange("B19").setValue(String(configData.adminPassword).trim());
+    saveAdminPassword_(String(configData.adminPassword).trim(), configSheet);
   }
   if (configData.marquee !== undefined) {
     configSheet.getRange("B20").setValue(String(configData.marquee).trim());
@@ -6924,6 +7047,7 @@ function saveConfigSettingsFromAdmin(pwd, configData) {
   } else if (configData.geminiApiKey !== undefined && String(configData.geminiApiKey).trim()) {
     configSheet.getRange("B21").setValue(String(configData.geminiApiKey).trim());
   }
+  getGeminiApiKey_(); // 收走明文；清空時一併刪除已保存的金鑰
   if (configData.calendarTimezone !== undefined && String(configData.calendarTimezone).trim()) {
     var cleanTz = String(configData.calendarTimezone).trim();
     configSheet.getRange("B22").setValue(cleanTz);
@@ -7136,6 +7260,14 @@ function forceResyncCalendarFromAdmin(pwd) {
 // 一鍵全刪行事曆排課活動（進階服務版：sendUpdates: "none" 不寄任何信）
 // ==========================================
 function clearAllTutoringCalendarEvents_(scope) {
+  return withCalendarLock_(30000, function() {
+    // 取消還沒執行的同步，否則剛清空的活動會馬上被加回來
+    deleteTriggersFor_("processCalendarSync");
+    return deleteTutoringCalendarEvents_(scope);
+  });
+}
+
+function deleteTutoringCalendarEvents_(scope) {
   var targetScope = (scope === "previous") ? "previous" : "current";
   var primarySs = SpreadsheetApp.getActiveSpreadsheet();
   var primaryConfig = getCalendarConfig_(primarySs);
@@ -7581,8 +7713,8 @@ function getCachedGeminiModels_(apiKey) {
 
   var modelsToTry = defaultModels.slice();
   try {
-    var listUrl = "https://generativelanguage.googleapis.com/v1beta/models?key=" + apiKey;
-    var listRes = UrlFetchApp.fetch(listUrl, { muteHttpExceptions: true });
+    var listUrl = "https://generativelanguage.googleapis.com/v1beta/models";
+    var listRes = UrlFetchApp.fetch(listUrl, { headers: { "x-goog-api-key": apiKey }, muteHttpExceptions: true });
     if (listRes.getResponseCode() === 200) {
       var listJson = JSON.parse(listRes.getContentText());
       if (listJson.models && Array.isArray(listJson.models)) {
@@ -7638,7 +7770,7 @@ function callGeminiJson_(apiKey, promptText, temperature) {
   var lastErrorMsg = "";
   for (var mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
     var modelName = modelsToTry[mIdx];
-    var url = "https://generativelanguage.googleapis.com/v1beta/models/" + modelName + ":generateContent?key=" + apiKey;
+    var url = "https://generativelanguage.googleapis.com/v1beta/models/" + modelName + ":generateContent";
     var payload = {
       contents: [{ role: "user", parts: [{ text: promptText }] }],
       generationConfig: {
@@ -7650,6 +7782,7 @@ function callGeminiJson_(apiKey, promptText, temperature) {
       var res = UrlFetchApp.fetch(url, {
         method: "post",
         contentType: "application/json",
+        headers: { "x-goog-api-key": apiKey },
         payload: JSON.stringify(payload),
         muteHttpExceptions: true
       });
@@ -7850,7 +7983,7 @@ function analyzeGmailInboxWithAICore_(targetSs, targetRowIndex) {
   var ss = targetSs || SpreadsheetApp.getActiveSpreadsheet();
   var sheet = ensureGmailInboxSheet_(ss);
   var configSheet = getSystemSheet_(ss, "Config");
-  var apiKey = configSheet ? String(configSheet.getRange("B21").getValue() || "").trim() : "";
+  var apiKey = getGeminiApiKey_();
   if (!apiKey) {
     return { success: false, message: "後台尚未設定 Gemini API Key，請先至系統設定（Config!B21）填寫金鑰。" };
   }
