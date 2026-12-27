@@ -56,6 +56,22 @@ test('公開課表不含學生姓名電話，但保留人數與課名括號', ()
   assert.equal(gas.stripNamesFromPublicCell_('數學 ($500/hr)', names), '數學 ($500/hr)');
 });
 
+test('公開課表：設定人數上限時只回傳人數，不回傳選課名單', () => {
+  const { gas, sheet, form } = setup();
+  sheet('Config').getRange(9, 2).setValue('數學');
+  sheet('Config').getRange(10, 2).setValue(5);
+  assert.equal(gas.submitSignupFromWeb(form()).status, 'success');
+  const res = gas.getTimetableDataForJson();
+  assert.equal(res.courseCapacityStatus[0].count, 1);
+  assert.doesNotMatch(JSON.stringify(res), /王小明|0912345678/);
+});
+
+test('行事曆共用與讀信排程開關不開放給網頁呼叫', () => {
+  const { gas } = setup();
+  assert.equal(typeof gas.shareStudentCalendar, 'undefined');
+  assert.equal(typeof gas.setupHourlyGmailAiTrigger, 'undefined');
+});
+
 test('教師模式：沒有登入 token 不能跳過停止選課日', () => {
   const { gas, form, sheet } = setup({ stopDate: ymd(daysFromNow(-1)) });
   assert.equal(gas.submitSignupFromWeb(form()).status, 'error');

@@ -35,7 +35,7 @@ function onOpen() {
     if (cfgOnOpen && cfgOnOpen.gmailAiHourlyEnabled) {
       var gmailOpenCtx = getGmailExecutionContext_(SpreadsheetApp.getActiveSpreadsheet());
       if (gmailOpenCtx.isDirectMatch) {
-        setupHourlyGmailAiTrigger(true); // 僅在目前帳號等於 Config!B12 老師 Gmail 時自動建立排程
+        setupHourlyGmailAiTrigger_(true); // 僅在目前帳號等於 Config!B12 老師 Gmail 時自動建立排程
       }
     }
   } catch(e) {
@@ -1415,7 +1415,6 @@ function getCourseCapacityStatusForJson() {
       configCourseName: rule.displayCourseName || rule.courseName,
       capacity: rule.capacity,
       count: Object.keys(allStudents).length,
-      students: Object.keys(allStudents).map(function(k) { return allStudents[k]; }),
       slotCounts: slotCounts
     };
   }));
@@ -2031,7 +2030,7 @@ function forceResyncCalendarFromMenu() {
 // ==========================================
 // 學生手動共用行事曆（進階服務版：sendUpdates: "none" 不寄任何信）
 // ==========================================
-function shareStudentCalendar(studentName, studentEmail) {
+function shareStudentCalendar_(studentName, studentEmail) {
   studentName = studentName ? studentName.toString().trim() : "";
   studentEmail = studentEmail ? studentEmail.toString().trim().toLowerCase() : "";
 
@@ -3873,7 +3872,7 @@ function updateStudentSettings(studentName, settings) {
   }
 
   if (isAutoShare && approved.email) {
-    try { shareStudentCalendar(approved.name, approved.email); } catch (e) {}
+    try { shareStudentCalendar_(approved.name, approved.email); } catch (e) {}
   }
 
   return { 
@@ -6961,13 +6960,13 @@ function saveConfigSettingsFromAdmin(pwd, configData) {
     configSheet.getRange("A31").setFontWeight("bold");
     var saveGmailCtx = getGmailExecutionContext_(ss);
     if (!gmailHourlyEnabled) {
-      try { setupHourlyGmailAiTrigger(false); } catch(e) {}
+      try { setupHourlyGmailAiTrigger_(false); } catch(e) {}
     } else if (saveGmailCtx.isDirectMatch) {
-      try { setupHourlyGmailAiTrigger(true); } catch(e) {}
+      try { setupHourlyGmailAiTrigger_(true); } catch(e) {}
     } else if (saveGmailCtx.mode === "missing_teacher_gmail") {
       gmailTriggerWarning = "尚未設定 Config!B12 老師 Gmail，已先儲存設定但暫不建立排程。";
     } else {
-      try { setupHourlyGmailAiTrigger(true); } catch(e) {}
+      try { setupHourlyGmailAiTrigger_(true); } catch(e) {}
       gmailTriggerWarning = "目前執行帳號（" + (saveGmailCtx.execEmail || "未知") + "）與老師 Gmail（" + saveGmailCtx.teacherGmail + "）不同；Apps Script 無法跨帳號直讀他人信箱，排程僅會抓取寄給／自動轉寄給老師 Gmail 的信件。若要直讀老師信箱，請改由老師帳號登入後在試算表選單點選「以目前帳號啟動每小時自動讀取」。";
     }
   }
@@ -8160,7 +8159,7 @@ function analyzeGmailInboxWithAICore_(targetSs, targetRowIndex) {
   };
 }
 
-function setupHourlyGmailAiTrigger(shouldEnable) {
+function setupHourlyGmailAiTrigger_(shouldEnable) {
   var triggers = ScriptApp.getProjectTriggers();
   var existingCount = 0;
   for (var i = 0; i < triggers.length; i++) {
@@ -8207,7 +8206,7 @@ function setupHourlyGmailAiTriggerFromMenu() {
     configSheet.getRange("A31").setValue("AI每小時自動讀取並解析Gmail(true/false)").setFontWeight("bold");
     configSheet.getRange("B31").setValue(true);
   }
-  setupHourlyGmailAiTrigger(true);
+  setupHourlyGmailAiTrigger_(true);
   ui.alert(
     "✅ 已啟動每小時 Gmail AI 自動讀取",
     "排程帳號：" + (ctx.execEmail || "目前帳號") + "\n" +
